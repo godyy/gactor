@@ -3,11 +3,18 @@ package gactor
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
 	pkgerrors "github.com/pkg/errors"
 )
+
+// DefaultMailboxWaterLevel 普通信箱积压水位线的默认比例.
+const DefaultMailboxWaterLevel = 0.5
+
+// defaultMailboxResetWaterLevelRatio 复位水位线相对触发水位线的默认比例.
+const defaultMailboxResetWaterLevelRatio = 0.5
 
 // ActorDefine Actor 定义接口.
 type ActorDefine interface {
@@ -102,6 +109,20 @@ type actorDefineBase struct {
 	// messageBoxSize 表示 Actor 的信箱大小.
 	messageBoxSize int
 
+	// mailboxWaterLevel 表示普通信箱积压触发水位线, 取值为占信箱容量的比例, 位于 (0,1].
+	mailboxWaterLevel float64
+
+	// mailboxResetWaterLevel 表示普通信箱积压复位水位线, 取值为占信箱容量的比例, 必须小于 mailboxWaterLevel.
+	mailboxResetWaterLevel float64
+
+	// mailboxHighWaterMark 表示普通信箱积压触发水位线对应的绝对长度.
+	// 由 mailboxWaterLevel 与 messageBoxSize 推导, 同类别的全部 Actor 共享.
+	mailboxHighWaterMark int64
+
+	// mailboxResetWaterMark 表示普通信箱积压复位水位线对应的绝对长度.
+	// 由 mailboxResetWaterLevel 与 messageBoxSize 推导, 同类别的全部 Actor 共享.
+	mailboxResetWaterMark int64
+
 	// recycleTime 表示 Actor 的回收时间.
 	// 若大于0, Actor 空闲超过该时间后会被系统回收.
 	// 否则, 不会被系统回收(适用于静态 Actor).
@@ -131,6 +152,27 @@ func (ad *actorDefineBase) init() error {
 		return errors.New("messageBoxSize must be greater than 0")
 	}
 
+	// 校验并规范化信箱触发/复位水位线, 并推导对应的绝对长度阈值.
+	if ad.mailboxWaterLevel < 0 || ad.mailboxWaterLevel > 1 {
+		return errors.New("mailboxWaterLevel must be within (0,1]")
+	}
+	if ad.mailboxWaterLevel == 0 {
+		ad.mailboxWaterLevel = DefaultMailboxWaterLevel
+	}
+
+	if ad.mailboxResetWaterLevel < 0 {
+		return errors.New("mailboxResetWaterLevel must not be negative")
+	}
+	if ad.mailboxResetWaterLevel == 0 {
+		ad.mailboxResetWaterLevel = ad.mailboxWaterLevel * defaultMailboxResetWaterLevelRatio
+	}
+	if ad.mailboxResetWaterLevel >= ad.mailboxWaterLevel {
+		return errors.New("mailboxResetWaterLevel must be less than mailboxWaterLevel")
+	}
+
+	ad.mailboxHighWaterMark = int64(math.Ceil(float64(ad.messageBoxSize) * ad.mailboxWaterLevel))
+	ad.mailboxResetWaterMark = int64(math.Ceil(float64(ad.messageBoxSize) * ad.mailboxResetWaterLevel))
+
 	return nil
 }
 
@@ -141,25 +183,29 @@ func (ad *actorDefineBase) needRecycle() bool {
 
 // ActorDefineConfig Actor 定义配置.
 type ActorDefineConfig struct {
-	Name              string                    // Actor 名称.
-	Category          ActorCategory             // Actor 类别.
-	Priority          int                       // Actor 优先级.
-	PriMessageBoxSize int                       // Actor 优先级信箱大小.
-	MessageBoxSize    int                       // Actor 信箱大小.
-	RecycleTime       time.Duration             // Actor 回收时间.
-	BehaviorCreator   func(Actor) ActorBehavior // Actor 行为构造器.
+	Name                   string                    // Actor 名称.
+	Category               ActorCategory             // Actor 类别.
+	Priority               int                       // Actor 优先级.
+	PriMessageBoxSize      int                       // Actor 优先级信箱大小.
+	MessageBoxSize         int                       // Actor 信箱大小.
+	MailboxWaterLevel      float64                   // Actor 普通信箱积压触发水位线比例, 0 表示使用默认值.
+	MailboxResetWaterLevel float64                   // Actor 普通信箱积压复位水位线比例, 0 表示使用默认值(触发线的一半).
+	RecycleTime            time.Duration             // Actor 回收时间.
+	BehaviorCreator        func(Actor) ActorBehavior // Actor 行为构造器.
 }
 
 // NewActorDefine 构造ActorDefine
 func NewActorDefine(config ActorDefineConfig) ActorDefine {
 	def := &actorDefine{
 		actorDefineBase: &actorDefineBase{
-			name:              config.Name,
-			category:          config.Category,
-			priority:          config.Priority,
-			priMessageBoxSize: config.PriMessageBoxSize,
-			messageBoxSize:    config.MessageBoxSize,
-			recycleTime:       config.RecycleTime,
+			name:                   config.Name,
+			category:               config.Category,
+			priority:               config.Priority,
+			priMessageBoxSize:      config.PriMessageBoxSize,
+			messageBoxSize:         config.MessageBoxSize,
+			mailboxWaterLevel:      config.MailboxWaterLevel,
+			mailboxResetWaterLevel: config.MailboxResetWaterLevel,
+			recycleTime:            config.RecycleTime,
 		},
 		behaviorCreator: config.BehaviorCreator,
 	}
@@ -168,25 +214,29 @@ func NewActorDefine(config ActorDefineConfig) ActorDefine {
 
 // CActorDefineConfig CActor 定义配置.
 type CActorDefineConfig struct {
-	Name              string                      // Actor 名称.
-	Category          ActorCategory               // Actor 类别.
-	Priority          int                         // Actor 优先级.
-	PriMessageBoxSize int                         // Actor 优先级信箱大小.
-	MessageBoxSize    int                         // Actor 信箱大小.
-	RecycleTime       time.Duration               // Actor 回收时间, 必须指定有效时间.
-	BehaviorCreator   func(CActor) CActorBehavior // Actor 行为构造器.
+	Name                   string                      // Actor 名称.
+	Category               ActorCategory               // Actor 类别.
+	Priority               int                         // Actor 优先级.
+	PriMessageBoxSize      int                         // Actor 优先级信箱大小.
+	MessageBoxSize         int                         // Actor 信箱大小.
+	MailboxWaterLevel      float64                     // Actor 普通信箱积压触发水位线比例, 0 表示使用默认值.
+	MailboxResetWaterLevel float64                     // Actor 普通信箱积压复位水位线比例, 0 表示使用默认值(触发线的一半).
+	RecycleTime            time.Duration               // Actor 回收时间, 必须指定有效时间.
+	BehaviorCreator        func(CActor) CActorBehavior // Actor 行为构造器.
 }
 
 // NewCActorDefine 构造CActorDefine
 func NewCActorDefine(config CActorDefineConfig) ActorDefine {
 	def := &cactorDefine{
 		actorDefineBase: &actorDefineBase{
-			name:              config.Name,
-			category:          config.Category,
-			priority:          config.Priority,
-			priMessageBoxSize: config.PriMessageBoxSize,
-			messageBoxSize:    config.MessageBoxSize,
-			recycleTime:       config.RecycleTime,
+			name:                   config.Name,
+			category:               config.Category,
+			priority:               config.Priority,
+			priMessageBoxSize:      config.PriMessageBoxSize,
+			messageBoxSize:         config.MessageBoxSize,
+			mailboxWaterLevel:      config.MailboxWaterLevel,
+			mailboxResetWaterLevel: config.MailboxResetWaterLevel,
+			recycleTime:            config.RecycleTime,
 		},
 		behaviorCreator: config.BehaviorCreator,
 	}

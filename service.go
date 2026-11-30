@@ -103,6 +103,7 @@ func (c *ServiceConfig) init() {
 	if c.QueueWriteTimeAlarmThreshold <= 0 {
 		c.QueueWriteTimeAlarmThreshold = 50 * time.Millisecond
 	}
+
 	if c.Migration.MaxConcurrentActors <= 0 {
 		c.Migration.MaxConcurrentActors = 256
 	}

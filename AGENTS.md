@@ -37,7 +37,7 @@ gactor 是基于 Actor 模型的 Go 并发框架（module `github.com/godyy/gact
 | `service_timer.go` | `Service.StartTimer` / `StopTimer` |
 | `service_packet_handler.go` | `Service.HandlePacket` 及各类数据包处理 |
 | `service_migration.go` | `MigrationConfig`、迁移公开 API（`StartMigration*` / `WaitMigrationConverged` / `FinishMigrationForwarding` / `FinalizeMigration` / `MigrationSnapshot`）与迁移状态 |
-| `service_monitor.go` | `ServiceMonitor`、`ServiceMigrationMonitor` 与各 `Monitor*Action` 枚举 |
+| `service_monitor.go` | `ServiceMonitor`、`ServiceMigrationMonitor`、`ServiceMailboxMonitor` 与各 `Monitor*Action` 枚举 |
 | `service_ack.go` / `ack.go` | `AckConfig` 与 `ackManager`（可靠投递重传） |
 | `service_option.go` | `ServiceOption`（`WithServiceLogger` / `WithServiceAckManager`） |
 | `rpc.go` | `RPCResp`、`RPCFunc`、`rpcManager` 及 RPC 调用/超时/回调实现 |
@@ -144,10 +144,14 @@ type ActorMigrationBehavior interface {
 | `Name` / `Category` | 名称与分类；`Category` 决定 `ActorUID.Category`，同名分类不可重复 |
 | `Priority` / `PriMessageBoxSize` | 优先级与优先级信箱大小；数值越小优先级越高 |
 | `MessageBoxSize` | 普通信箱大小 |
+| `MailboxWaterLevel` | 普通信箱积压触发水位线，占 `MessageBoxSize` 比例且位于 `(0,1]`；`0` 用默认 `0.5` |
+| `MailboxResetWaterLevel` | 普通信箱积压复位水位线，占比且必须小于触发线；`0` 用默认（触发线一半） |
 | `RecycleTime` | 空闲回收时间；`> 0` 超时自动回收，`0` 表示常驻（**CActor 必须 > 0**） |
 | `BehaviorCreator` | 行为工厂，每次创建返回一个新的 Behavior 实例（不能为空） |
 
-约束（`init()` 校验，违反会 panic）：`Name` 非空、`PriMessageBoxSize > 0`、`MessageBoxSize > 0`、`BehaviorCreator != nil`、CActor 的 `RecycleTime > 0`。
+约束（`init()` 校验，违反会 panic）：`Name` 非空、`PriMessageBoxSize > 0`、`MessageBoxSize > 0`、`BehaviorCreator != nil`、CActor 的 `RecycleTime > 0`；`MailboxWaterLevel ∈ (0,1]` 且 `MailboxResetWaterLevel < MailboxWaterLevel`（为 0 时取默认值），构造期据此推导绝对长度阈值（`ceil(MessageBoxSize * level)`），同类别的全部 Actor 共享，运行时按 O(1) 边沿触发 + 滞回复位上报（见 §3.5 的 `ServiceMailboxMonitor`）。
+
+> `PriMessageBoxSize` 现已按配置生效（历史版本曾硬编码为 100），用于界定优先信箱容量与阻塞判定。
 
 - 普通 Actor：`NewActorDefine(ActorDefineConfig{...})`
 - 客户端 Actor：`NewCActorDefine(CActorDefineConfig{...})`
@@ -165,7 +169,7 @@ type ActorMigrationBehavior interface {
 | `NetAgent` | 向指定节点发送字节（`Send2Node`） |
 | `PacketCodec` | 业务负载编解码，同时实现 `BytesManager` |
 | `TimeSystem` | `Now()` / `Until(t)`；通常返回 `DefTimeSystem` |
-| `ServiceMonitor` | Actor/定时器/RPC/Cast 计数上报；可返回 `nil` |
+| `ServiceMonitor` | Actor/定时器/RPC/Cast 计数上报；可返回 `nil`；可选实现 `ServiceMigrationMonitor` / `ServiceMailboxMonitor` 分别接收迁移与信箱积压事件 |
 
 `ServiceConfig` 主要字段与默认值：
 

@@ -116,9 +116,11 @@ actor_loop_for:
 		if msg, ok := core.messageBox.Dequeue(); ok {
 			core.waitMessage.Store(false)
 			actorHandleMsg(a, msg)
-			if core.messageBox.Size() <= 0 {
+			size := core.messageBox.Size()
+			if size <= 0 {
 				core.resetRecycleTimer(false)
 			}
+			core.resetMailboxHighWater(size)
 			continue
 		}
 
@@ -128,9 +130,11 @@ actor_loop_for:
 		if msg, ok := core.messageBox.Dequeue(); ok {
 			core.waitMessage.Store(false)
 			actorHandleMsg(a, msg)
-			if core.messageBox.Size() <= 0 {
+			size := core.messageBox.Size()
+			if size <= 0 {
 				core.resetRecycleTimer(false)
 			}
+			core.resetMailboxHighWater(size)
 			continue
 		}
 
@@ -429,6 +433,8 @@ type actorCore struct {
 	svc              *Service                  // 隶属的 Service.
 	priMessageBox    chan message              // 优先信箱，用于处理高优先级消息.
 	messageBox       *gmpsc.Queue[message]     // 信箱.
+	mboxHighWater    atomic.Bool               // 普通信箱是否已越过水位线(边沿触发去抖).
+	priBoxBlocked    atomic.Bool               // 优先信箱阻塞去抖标志.
 	messageNotify    chan struct{}             // 信箱通知.
 	waitMessage      atomic.Bool               // 是否等待消息.
 	asyncCallId      uint32                    // 异步调用ID.
@@ -463,6 +469,49 @@ func newActorCore(ad *actorDefineBase, id ActorID, leaseId string, svc *Service)
 		refCount: 0,
 	}
 	return a
+}
+
+// checkMailboxHighWater 检查普通信箱是否越过水位线并上报(边沿触发, 仅在首次越过时上报).
+func (a *actorCore) checkMailboxHighWater() {
+	mark := a.mailboxHighWaterMark
+	if mark <= 0 {
+		return
+	}
+
+	if size := a.messageBox.Size(); size >= mark {
+		if a.mboxHighWater.CompareAndSwap(false, true) {
+			a.svc.monitorMailboxLength(a.category, a.id, size)
+			a.svc.monitorMailboxHighWater(a.category, a.id)
+		}
+	}
+}
+
+// resetMailboxHighWater 当普通信箱回落到复位水位线及以下时复位水位线标志.
+func (a *actorCore) resetMailboxHighWater(size int64) {
+	if size > a.mailboxResetWaterMark {
+		return
+	}
+
+	if a.mboxHighWater.Swap(false) {
+		a.svc.monitorMailboxLength(a.category, a.id, size)
+	}
+}
+
+// checkPriBoxBlocked 检查优先信箱是否阻塞并上报(去抖, 仅在由未阻塞转为阻塞时上报一次).
+func (a *actorCore) checkPriBoxBlocked() {
+	if len(a.priMessageBox) >= cap(a.priMessageBox) {
+		if a.priBoxBlocked.CompareAndSwap(false, true) {
+			a.svc.monitorPriMailboxBlocked(a.category, a.id, len(a.priMessageBox))
+		}
+	} else {
+		a.priBoxBlocked.Store(false)
+	}
+}
+
+// sendPriMessageBox 向优先信箱发送消息, 发送前检查是否阻塞.
+func (a *actorCore) sendPriMessageBox(msg message) {
+	a.checkPriBoxBlocked()
+	a.priMessageBox <- msg
 }
 
 func (a *actorCore) core() *actorCore {
@@ -729,7 +778,7 @@ func (a *actorCore) receiveMessage(msg message) error {
 	// 因此直接进入优先信箱，避免被普通信箱阻塞。
 	if _, ok := msg.(*messageMigrationResult); ok {
 		begin := time.Now()
-		a.priMessageBox <- msg
+		a.sendPriMessageBox(msg)
 		if d := time.Since(begin); d > a.svc.getCfg().QueueWriteTimeAlarmThreshold {
 			a.getLogger().Warnf("receive priority migration message cost:%dms", d.Milliseconds())
 		}
@@ -737,8 +786,11 @@ func (a *actorCore) receiveMessage(msg message) error {
 	}
 
 	if !a.messageBox.Enqueue(msg) {
+		a.svc.monitorMailboxFull(a.category, a.id)
 		return ErrCodeActorBusy
 	}
+
+	a.checkMailboxHighWater()
 
 	if a.waitMessage.Load() {
 		select {
@@ -758,7 +810,7 @@ func (a *actorCore) receiveCompletedAsyncRPC(resp RPCResp, cb ActorRPCFunc) erro
 
 	msg := newMessageCompletedAsyncRPC(resp.payload, resp.err, cb, resp.ctx)
 	begin := time.Now()
-	a.priMessageBox <- msg
+	a.sendPriMessageBox(msg)
 	if d := time.Since(begin); d > a.svc.getCfg().QueueWriteTimeAlarmThreshold {
 		a.getLogger().Warnf("receiveCompletedAsyncRPC cost:%dms", d.Milliseconds())
 	}
@@ -818,6 +870,7 @@ func (a *actorCore) receiveTriggerdTimer(tid TimerId, cb ActorTimerFunc, cbctx a
 
 	msg := newMessageTriggeredTimer(tid, cb, cbctx)
 	begin := time.Now()
+	a.checkPriBoxBlocked()
 	select {
 	case a.priMessageBox <- msg:
 		if d := time.Since(begin); d > a.svc.getCfg().QueueWriteTimeAlarmThreshold {
@@ -849,7 +902,7 @@ func (a *actorCore) receiveAsyncCall(id uint32, value any, err error) error {
 
 	msg := newMessageAsyncCall(id, value, err)
 	begin := time.Now()
-	a.priMessageBox <- msg
+	a.sendPriMessageBox(msg)
 	if d := time.Since(begin); d > a.svc.getCfg().QueueWriteTimeAlarmThreshold {
 		a.getLogger().Warnf("receiveAsyncCall cost:%dms", d.Milliseconds())
 	}

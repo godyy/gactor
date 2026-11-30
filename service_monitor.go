@@ -29,6 +29,23 @@ type ServiceMigrationMonitor interface {
 	MonitorMigrationConverged(duration time.Duration)
 }
 
+// ServiceMailboxMonitor 是可选的信箱积压监控扩展。
+// 现有 ServiceMonitor 实现无需修改；只有实现该接口时才会收到信箱水位事件。
+type ServiceMailboxMonitor interface {
+	// MonitorActorMailboxLength 上报 Actor 普通信箱长度。
+	// 仅在越过水位线采样或队列排空归零时上报。
+	MonitorActorMailboxLength(category ActorCategory, id ActorID, length int64)
+
+	// MonitorActorMailboxHighWater 上报 Actor 普通信箱越过水位线。
+	MonitorActorMailboxHighWater(category ActorCategory, id ActorID)
+
+	// MonitorActorMailboxFull 上报 Actor 普通信箱已满, 新消息被拒绝。
+	MonitorActorMailboxFull(category ActorCategory, id ActorID)
+
+	// MonitorActorPriMailboxBlocked 上报 Actor 优先信箱阻塞, length 为当前占用。
+	MonitorActorPriMailboxBlocked(category ActorCategory, id ActorID, length int)
+}
+
 // MonitorMigrationAction 描述迁移运行时事件。
 type MonitorMigrationAction int
 
@@ -256,6 +273,34 @@ func (s *Service) monitorRPCActionSend2LocalErr(err error) {
 		} else {
 			monitor.MonitorRPCAction(MonitorCASend2LocalErr)
 		}
+	}
+}
+
+func (s *Service) monitorMailboxLength(category ActorCategory, id ActorID, length int64) {
+	monitor, ok := s.cfg.Handler.GetMonitor().(ServiceMailboxMonitor)
+	if ok && monitor != nil {
+		monitor.MonitorActorMailboxLength(category, id, length)
+	}
+}
+
+func (s *Service) monitorMailboxHighWater(category ActorCategory, id ActorID) {
+	monitor, ok := s.cfg.Handler.GetMonitor().(ServiceMailboxMonitor)
+	if ok && monitor != nil {
+		monitor.MonitorActorMailboxHighWater(category, id)
+	}
+}
+
+func (s *Service) monitorMailboxFull(category ActorCategory, id ActorID) {
+	monitor, ok := s.cfg.Handler.GetMonitor().(ServiceMailboxMonitor)
+	if ok && monitor != nil {
+		monitor.MonitorActorMailboxFull(category, id)
+	}
+}
+
+func (s *Service) monitorPriMailboxBlocked(category ActorCategory, id ActorID, length int) {
+	monitor, ok := s.cfg.Handler.GetMonitor().(ServiceMailboxMonitor)
+	if ok && monitor != nil {
+		monitor.MonitorActorPriMailboxBlocked(category, id, length)
 	}
 }
 

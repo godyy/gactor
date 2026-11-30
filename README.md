@@ -161,12 +161,15 @@ var PlayerDefine = gactor.NewCActorDefine(gactor.CActorDefineConfig{
 | `Name` / `Category` | Actor 名称与分类；`Category` 决定 `ActorUID.Category` |
 | `Priority` / `PriMessageBoxSize` | 优先级与优先级信箱大小；数值越小优先级越高 |
 | `MessageBoxSize` | 普通信箱大小 |
+| `MailboxWaterLevel` | 普通信箱积压触发水位线，占 `MessageBoxSize` 的比例，位于 `(0,1]`；`0` 表示使用默认值 `0.5` |
+| `MailboxResetWaterLevel` | 普通信箱积压复位水位线，占比且必须小于触发线；`0` 表示使用默认值（触发线的一半） |
 | `RecycleTime` | 空闲回收时间；`> 0` 时超时自动回收，`0` 表示常驻（CActor 必须 `> 0`） |
 | `BehaviorCreator` | 行为工厂，每次启动返回一个新的 Behavior 实例 |
 
 注意事项：
 
 - `PriMessageBoxSize` 与 `MessageBoxSize` 都必须大于 0，`BehaviorCreator` 不能为空。
+- 触发/复位水位线在构造期校验（触发线须位于 `(0,1]`、复位线须小于触发线），并推导为占信箱容量的绝对长度阈值，同类别全部 Actor 共享。
 - 高优先级消息进入优先级信箱，会被优先处理。
 - 定义在 `Service` 启动前通过 `ServiceConfig.ActorConfig.ActorDefines` 注册。
 
@@ -185,7 +188,7 @@ var PlayerDefine = gactor.NewCActorDefine(gactor.CActorDefineConfig{
 | `NetAgent` | 向指定节点发送字节数据 |
 | `PacketCodec` | 业务负载编解码，同时也是 `BytesManager` |
 | `TimeSystem` | 提供当前时间与时间差 |
-| `ServiceMonitor` | Actor、定时器、RPC、Cast 监控；可选实现 `ServiceMigrationMonitor` 接收迁移事件 |
+| `ServiceMonitor` | Actor、定时器、RPC、Cast 监控；可选实现 `ServiceMigrationMonitor` / `ServiceMailboxMonitor` 分别接收迁移事件与信箱积压事件 |
 
 下面给出一份**最小可编译**的实现样板（网络代理与监控此处省略/置空，注册表为内存版；生产环境请替换为共享存储与真实网络层，完整实现见 [internal/examples/s2s](file:///Users/godyy/work/go/godyy/gactor/internal/examples/s2s)）。
 
@@ -626,6 +629,31 @@ go func() {
 }()
 ```
 
+### 3.5 信箱积压观测
+
+框架内置轻量的信箱积压观测，用于发现 Actor 过载。开启方式：让 `ServiceHandler.GetMonitor()` 返回的 `ServiceMonitor` **额外实现**可选接口 `ServiceMailboxMonitor`；未实现时无任何上报开销。
+
+```go
+// ServiceMailboxMonitor 是可选的信箱积压监控扩展，现有 ServiceMonitor 实现无需修改。
+type ServiceMailboxMonitor interface {
+	// 普通信箱长度；仅在越过触发水位线采样或回落到复位水位线及以下时上报。
+	MonitorActorMailboxLength(category ActorCategory, id ActorID, length int64)
+	// 普通信箱越过触发水位线。
+	MonitorActorMailboxHighWater(category ActorCategory, id ActorID)
+	// 普通信箱已满，新消息被拒绝。
+	MonitorActorMailboxFull(category ActorCategory, id ActorID)
+	// 优先信箱阻塞，length 为当前占用。
+	MonitorActorPriMailboxBlocked(category ActorCategory, id ActorID, length int)
+}
+```
+
+触发线与复位线按 Actor 类别配置在 `ActorDefineConfig` / `CActorDefineConfig`（见《1. 定义 Actor》）：
+
+- `MailboxWaterLevel`：触发水位线，占 `MessageBoxSize` 的比例，位于 `(0,1]`，默认 `0.5`。
+- `MailboxResetWaterLevel`：复位水位线，占比且必须小于触发线，默认取触发线的一半。
+
+构造期校验两条水位线并推导各自的绝对长度阈值（`ceil(MessageBoxSize * level)`），同类别的全部 Actor 共享。运行时在消息投递 / 消费 / 拒绝路径做 **O(1) 边沿触发**上报：越过触发线上报一次，回落到复位线及以下复位，二者之间为死区（滞回），避免阈值附近抖动放大计数；优先信箱阻塞同样去抖后上报。整个过程无后台 goroutine / 遍历 / 加锁。
+
 ## 4. 停机流程
 
 `Service.Stop()`：
@@ -748,7 +776,7 @@ if err != nil {
 | --- | --- | --- |
 | 回调上下文 CbCtx | `NewCbCtx(pairs...)` / `CbCtxRelease(km)`；`AsyncRPC(..., cbctx)` / `StartTimer(..., cbctx)` | 随异步 RPC、定时器携带任意键值，回调中通过 `RPCResp.Ctx()` / `ActorTimerArgs.Ctx` 取回。 |
 | 可靠投递重传 | `AckConfig` + `WithServiceAckManager` / `WithClientAckManager` | 记录已发出待确认的数据包，超时后按 `TickInterval` 重试，达到 `MaxRetry` 判定失败。未启用时不做确认。 |
-| 监控上报 | `ServiceMonitor`（`ServiceHandler.GetMonitor()`）；`ServiceMigrationMonitor` | 上报 Actor / 定时器 / RPC / Cast 动作计数（`Monitor*Action` 枚举）；额外实现 `ServiceMigrationMonitor` 可收到迁移运行时事件与收敛耗时。 |
+| 监控上报 | `ServiceMonitor`（`ServiceHandler.GetMonitor()`）；`ServiceMigrationMonitor` / `ServiceMailboxMonitor` | 上报 Actor / 定时器 / RPC / Cast 动作计数（`Monitor*Action` 枚举）；额外实现 `ServiceMigrationMonitor` 可收到迁移运行时事件与收敛耗时，实现 `ServiceMailboxMonitor` 可收到信箱长度 / 越水位线 / 满 / 优先信箱阻塞事件（见 §3.5）。 |
 | 统一错误码 | `ErrCode` 常量；`Err2ErrCode(err)` | 覆盖编解码、服务状态、Actor 状态与迁移状态，便于在响应中返回稳定错误码。 |
 | 优先级邮箱 | `ActorDefineConfig.Priority` / `PriMessageBoxSize` | 数值越小优先级越高；高优先级消息优先投递执行，停机时也优先处理。 |
 | Context 挂起 / 复制 | `ContextSuspender`；`Context.Clone()` | 手动挂起处理链，异步完成后 `Resume` 继续；`Clone` 用于把 `Context` 安全地带入异步场景。 |
@@ -788,7 +816,7 @@ if err := actor.AsyncRPC(target, &req, func(a gactor.Actor, resp gactor.RPCResp)
 - `service.go` / `service_actor.go`：Service 生命周期、Actor 管理与分发。
 - `service_rpc.go`：同步和异步 RPC 实现。
 - `service_migration.go`：动态迁移、收敛、转发和最终清理。
-- `service_monitor.go`：监控接口与动作定义。
+- `service_monitor.go`：监控接口（`ServiceMonitor` / `ServiceMigrationMonitor` / `ServiceMailboxMonitor`）与动作定义。
 - `client.go`：客户端组件与 `ClientHandler`。
 - `packet.go` / `net.go` / `bytes.go`：数据包协议、网络与字节缓冲抽象。
 - `actor_location.go`：`ActorRegistry` 与 `ActorRouter` 抽象。
