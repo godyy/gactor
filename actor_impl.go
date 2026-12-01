@@ -226,6 +226,8 @@ func actorStopped(a actorImpl) {
 	}
 
 	a.stopped()
+	// 上报信箱释放, 供监控清理按 Actor 实例维度采集的指标。
+	svc.monitorMailboxReleased(core.category, core.id)
 	svc.onActorStopped(a)
 }
 

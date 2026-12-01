@@ -44,6 +44,10 @@ type ServiceMailboxMonitor interface {
 
 	// MonitorActorPriMailboxBlocked 上报 Actor 优先信箱阻塞, length 为当前占用。
 	MonitorActorPriMailboxBlocked(category ActorCategory, id ActorID, length int)
+
+	// MonitorActorMailboxReleased 上报 Actor 信箱已释放(Actor 最终停机)。
+	// 用于清理按 Actor 实例维度采集的指标, 避免其随 Actor 回收而残留。
+	MonitorActorMailboxReleased(category ActorCategory, id ActorID)
 }
 
 // MonitorMigrationAction 描述迁移运行时事件。
@@ -301,6 +305,13 @@ func (s *Service) monitorPriMailboxBlocked(category ActorCategory, id ActorID, l
 	monitor, ok := s.cfg.Handler.GetMonitor().(ServiceMailboxMonitor)
 	if ok && monitor != nil {
 		monitor.MonitorActorPriMailboxBlocked(category, id, length)
+	}
+}
+
+func (s *Service) monitorMailboxReleased(category ActorCategory, id ActorID) {
+	monitor, ok := s.cfg.Handler.GetMonitor().(ServiceMailboxMonitor)
+	if ok && monitor != nil {
+		monitor.MonitorActorMailboxReleased(category, id)
 	}
 }
 

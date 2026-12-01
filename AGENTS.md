@@ -149,7 +149,7 @@ type ActorMigrationBehavior interface {
 | `RecycleTime` | 空闲回收时间；`> 0` 超时自动回收，`0` 表示常驻（**CActor 必须 > 0**） |
 | `BehaviorCreator` | 行为工厂，每次创建返回一个新的 Behavior 实例（不能为空） |
 
-约束（`init()` 校验，违反会 panic）：`Name` 非空、`PriMessageBoxSize > 0`、`MessageBoxSize > 0`、`BehaviorCreator != nil`、CActor 的 `RecycleTime > 0`；`MailboxWaterLevel ∈ (0,1]` 且 `MailboxResetWaterLevel < MailboxWaterLevel`（为 0 时取默认值），构造期据此推导绝对长度阈值（`ceil(MessageBoxSize * level)`），同类别的全部 Actor 共享，运行时按 O(1) 边沿触发 + 滞回复位上报（见 §3.5 的 `ServiceMailboxMonitor`）。
+约束（`init()` 校验，违反会 panic）：`Name` 非空、`PriMessageBoxSize > 0`、`MessageBoxSize > 0`、`BehaviorCreator != nil`、CActor 的 `RecycleTime > 0`；`MailboxWaterLevel ∈ (0,1]` 且 `MailboxResetWaterLevel < MailboxWaterLevel`（为 0 时取默认值），构造期据此推导绝对长度阈值（`ceil(MessageBoxSize * level)`），同类别的全部 Actor 共享，运行时按 O(1) 边沿触发 + 滞回复位上报，Actor 停机时再上报一次信箱释放事件（见 §3.5 的 `ServiceMailboxMonitor`）。
 
 > `PriMessageBoxSize` 现已按配置生效（历史版本曾硬编码为 100），用于界定优先信箱容量与阻塞判定。
 

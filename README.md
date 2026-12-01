@@ -644,6 +644,8 @@ type ServiceMailboxMonitor interface {
 	MonitorActorMailboxFull(category ActorCategory, id ActorID)
 	// 优先信箱阻塞，length 为当前占用。
 	MonitorActorPriMailboxBlocked(category ActorCategory, id ActorID, length int)
+	// 信箱释放（Actor 最终停机）；用于清理按 Actor 实例维度采集的指标。
+	MonitorActorMailboxReleased(category ActorCategory, id ActorID)
 }
 ```
 
@@ -652,7 +654,7 @@ type ServiceMailboxMonitor interface {
 - `MailboxWaterLevel`：触发水位线，占 `MessageBoxSize` 的比例，位于 `(0,1]`，默认 `0.5`。
 - `MailboxResetWaterLevel`：复位水位线，占比且必须小于触发线，默认取触发线的一半。
 
-构造期校验两条水位线并推导各自的绝对长度阈值（`ceil(MessageBoxSize * level)`），同类别的全部 Actor 共享。运行时在消息投递 / 消费 / 拒绝路径做 **O(1) 边沿触发**上报：越过触发线上报一次，回落到复位线及以下复位，二者之间为死区（滞回），避免阈值附近抖动放大计数；优先信箱阻塞同样去抖后上报。整个过程无后台 goroutine / 遍历 / 加锁。
+构造期校验两条水位线并推导各自的绝对长度阈值（`ceil(MessageBoxSize * level)`），同类别的全部 Actor 共享。运行时在消息投递 / 消费 / 拒绝路径做 **O(1) 边沿触发**上报：越过触发线上报一次，回落到复位线及以下复位，二者之间为死区（滞回），避免阈值附近抖动放大计数；优先信箱阻塞同样去抖后上报。此外，Actor 最终停机时会上报一次 `MonitorActorMailboxReleased`，用于清理按实例维度采集的指标，避免其随 Actor 回收而残留。整个过程无后台 goroutine / 遍历 / 加锁。
 
 ## 4. 停机流程
 
@@ -776,7 +778,7 @@ if err != nil {
 | --- | --- | --- |
 | 回调上下文 CbCtx | `NewCbCtx(pairs...)` / `CbCtxRelease(km)`；`AsyncRPC(..., cbctx)` / `StartTimer(..., cbctx)` | 随异步 RPC、定时器携带任意键值，回调中通过 `RPCResp.Ctx()` / `ActorTimerArgs.Ctx` 取回。 |
 | 可靠投递重传 | `AckConfig` + `WithServiceAckManager` / `WithClientAckManager` | 记录已发出待确认的数据包，超时后按 `TickInterval` 重试，达到 `MaxRetry` 判定失败。未启用时不做确认。 |
-| 监控上报 | `ServiceMonitor`（`ServiceHandler.GetMonitor()`）；`ServiceMigrationMonitor` / `ServiceMailboxMonitor` | 上报 Actor / 定时器 / RPC / Cast 动作计数（`Monitor*Action` 枚举）；额外实现 `ServiceMigrationMonitor` 可收到迁移运行时事件与收敛耗时，实现 `ServiceMailboxMonitor` 可收到信箱长度 / 越水位线 / 满 / 优先信箱阻塞事件（见 §3.5）。 |
+| 监控上报 | `ServiceMonitor`（`ServiceHandler.GetMonitor()`）；`ServiceMigrationMonitor` / `ServiceMailboxMonitor` | 上报 Actor / 定时器 / RPC / Cast 动作计数（`Monitor*Action` 枚举）；额外实现 `ServiceMigrationMonitor` 可收到迁移运行时事件与收敛耗时，实现 `ServiceMailboxMonitor` 可收到信箱长度 / 越水位线 / 满 / 优先信箱阻塞 / 信箱释放事件（见 §3.5）。 |
 | 统一错误码 | `ErrCode` 常量；`Err2ErrCode(err)` | 覆盖编解码、服务状态、Actor 状态与迁移状态，便于在响应中返回稳定错误码。 |
 | 优先级邮箱 | `ActorDefineConfig.Priority` / `PriMessageBoxSize` | 数值越小优先级越高；高优先级消息优先投递执行，停机时也优先处理。 |
 | Context 挂起 / 复制 | `ContextSuspender`；`Context.Clone()` | 手动挂起处理链，异步完成后 `Resume` 继续；`Clone` 用于把 `Context` 安全地带入异步场景。 |
